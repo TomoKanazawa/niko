@@ -5,15 +5,24 @@ Everything lives under `.niko/<app>/` on your machine. The types are in `package
 ```
 niko.config.yaml      start URL, origins in scope, models, budgets
 policy.yaml              read or write decision per endpoint; `by: user` entries are never overwritten
-pseudonyms.json          real value -> replacement. Never leaves the machine
-session-cookies.json     session cookies of the capture profile. Treat like a password
-profile/                 Chrome profile used only by this tool
+pseudonyms.json          real value -> replacement; secrets as "sha256:<hash of the value>" -> replacement, so the
+                         table never holds a live session. Never leaves the machine
+session-cookies.json     only briefly: a session from `niko adopt`, taken into profile/ and deleted at the next start
+profile/                 Chrome profile used only by this tool. It holds the login: Chrome keeps session cookies
+                         across restarts (--restore-last-session), and its saved password is in the computer's own
+                         password store
+signin.json              { loginUrl?, name?, savedAt? }: the login page, and the sign-in name for a login that asks
+                         for it on a page of its own. Never a password. 0600
+recorder.json            on a recording machine: { server, keyId, privateKey (PKCS#8 PEM) } or { server, token },
+                         uploaded ids, lastChanges, signInFailures, last round. 0600
+invite.json              on a receiver: { hash, createdAt, expiresAt, usedAt? } of the app's open invite. 0600
+recorders/<keyId>.json   on a receiver: { keyId, publicKey (SPKI DER, base64), addedAt } per enrolled recorder
+run/copy-updated.json    { at, why }: written after each received recording or build; a running copy reloads on change
 captures/<id>/
   manifest.json          when, how, scrub status, and afterReset when the app's data had been put back first
   episodes/1.jsonl       one event per line: action, exchange, ws, snapshot, probe, console, dialog, popup, gate
   bodies/<sha256>        request and response bodies, stored once
   snapshots/             <id>.html and <id>.aria.txt per snapshot
-  har/1.har              Playwright's HAR
   scrubbed/              the same, with secrets (and optionally personal data) replaced. Analysis, the builder
                          and the copy read only this
 analysis/
@@ -54,7 +63,22 @@ scrubbed/bodies/<sha256>  refused when the content does not match the name
 scrubbed/snapshots/<file>
 ```
 
-The raw recording, the HAR file, `pseudonyms.json`, `session-cookies.json` and `profile/` are never in a pack.
+The raw recording, `pseudonyms.json`, `signin.json`, `recorder.json` and `profile/` are never in a pack. A
+recorder deletes the raw recording once the scrubbed one exists.
+
+## Recorder requests
+
+A recorder that took up an invite signs each request to the receiver with its ed25519 key:
+
+```
+Authorization: Niko-Signature key=<keyId>,ts=<ms since 1970>,nonce=<32 hex>,sig=<base64>
+```
+
+`sig` is the signature of `<METHOD>\n<path>\n<ts>\n<nonce>`. The receiver refuses a timestamp more than five
+minutes off, and a nonce it has seen in the last ten minutes. `keyId` is the first 32 hex characters of the
+SHA-256 of the public key. Taking up an invite is `POST /invite/<code>` with `{ "publicKey": <SPKI DER, base64> }`;
+it answers `{ app, startUrl, origins, keyId }` once, and `410` after that or after the invite expires.
+`GET /invite/<code>` is the page the person sees.
 On the receiver a recording therefore has only `manifest.json`, `coverage.json`, `drift.json` and `scrubbed/`,
 and `niko scrub` leaves it as it is.
 

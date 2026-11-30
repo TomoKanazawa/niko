@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { faker } from "@faker-js/faker";
 import type { CaptureEvent, Headers, Manifest } from "../types.js";
@@ -143,9 +143,13 @@ export async function scrubCapture(paths: AppPaths, id: string, mode: "secrets" 
   // real value -> replacement. The same real value always maps to the same replacement, across captures.
   const pseudoFile = join(paths.root, "pseudonyms.json");
   const known: Record<string, string> = existsSync(pseudoFile) ? readJson(pseudoFile) : {};
-  const map = new Map<string, string>(Object.entries(known));
+  // Secrets (session ids, tokens, passwords) are kept by their hash only: the same one still gets the same
+  // placeholder in every capture, and the table never holds a live session.
+  const hashed = new Map<string, string>();
+  const map = new Map<string, string>();
+  for (const [k, v] of Object.entries(known)) (k.startsWith("sha256:") ? hashed : map).set(k, v);
   const counters: Record<string, number> = {};
-  for (const v of map.values()) {
+  for (const v of [...map.values(), ...hashed.values()]) {
     const m = /^SBX_([A-Z]+)_(\d+)$/.exec(v);
     if (m) counters[m[1]!] = Math.max(counters[m[1]!] ?? 0, +m[2]!);
   }
@@ -153,6 +157,11 @@ export async function scrubCapture(paths: AppPaths, id: string, mode: "secrets" 
   let pii = 0;
   const addSecret = (value: string | undefined | null, type: "SESSION" | "CSRF" | "SECRET" | "PASSWORD") => {
     if (!value || value.length < 6 || /^SBX_/.test(value) || map.has(value)) return;
+    const seen = hashed.get(`sha256:${sha256(value)}`);
+    if (seen) {
+      map.set(value, seen);
+      return;
+    }
     counters[type] = (counters[type] ?? 0) + 1;
     map.set(value, `SBX_${type}_${counters[type]}`);
     secrets++;
@@ -317,7 +326,10 @@ export async function scrubCapture(paths: AppPaths, id: string, mode: "secrets" 
       } else writeFileSync(join(out, "snapshots", f), sub(readFileSync(join(snapDir, f), "utf8")));
     }
 
-  writeJson(pseudoFile, Object.fromEntries(map));
+  const table: Record<string, string> = Object.fromEntries(hashed);
+  for (const [k, v] of map) table[/^SBX_(SESSION|CSRF|SECRET|PASSWORD)_\d+$/.test(v) ? `sha256:${sha256(k)}` : k] = v;
+  writeJson(pseudoFile, table);
+  chmodSync(pseudoFile, 0o600);
   const manifest = readJson<Manifest>(join(base, "manifest.json"));
   manifest.scrub = mode;
   if (mode === "pii") manifest.phi = true;

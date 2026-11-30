@@ -156,8 +156,10 @@ describe("a recorder on one machine, the copy on another", () => {
     expect(jobs[0]).toMatchObject({ kind: "capture", capture: t.capture, built: true });
     expect(builds[0]).toMatchObject({ maxUsd: 5, resume: true, clusters: undefined });
 
-    // The session is on the recording machine and nowhere on the receiving one.
-    expect(readFileSync(join(paths.root, "session-cookies.json"), "utf8")).toContain(session.value);
+    // The handed-over session went into the browser's own profile (its file is gone), and nowhere on the receiver.
+    expect(existsSync(join(paths.root, "session-cookies.json"))).toBe(false);
+    for (const f of walk(paths.root).filter((f) => !f.startsWith("profile/")))
+      expect(readFileSync(join(paths.root, f), "latin1")).not.toContain(session.value);
     const received = walk(serverCwd);
     for (const f of received) expect(readFileSync(join(serverCwd, f), "latin1")).not.toContain(session.value);
     for (const kept of ["profile", "session-cookies.json", "pseudonyms.json", "recorder.json", "/har/", "incoming/"])

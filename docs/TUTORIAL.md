@@ -112,7 +112,7 @@ $SB analyze
 
 ```
 Endpoints: 15  (static 2, read 8, write 3, session 1, noise 1)
-Exchanges: 55; kept back for checking: 10; read-after-write checks: 3
+Exchanges: 55; kept back for checking: 5; read-after-write checks: 3
 Named in the app's code but never seen (3): /notes, /sign, /ws
 Files: /Users/you/niko-tutorial/.niko/127.0.0.1_4010/analysis
 ```
@@ -271,7 +271,7 @@ $SB capture --explore --headless --max-actions 25
 ```
 
 ```
-Explored 7 states with 24 actions; refused 7 controls.
+Explored 7 states with 24 actions; refused 7 controls. Links: 4 kinds opened, 1 refused, 0 not reached (see coverage.json).
 Probe pass: 26 of 26 safe GETs repeated.
 Capture 20261111-202147 saved. 280 exchanges in 15 endpoints so far.
 Next: niko up (replay as recorded), or niko build (make it stateful).

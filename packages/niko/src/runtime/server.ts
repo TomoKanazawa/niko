@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import { chromium } from "playwright";
 import type { AppConfig } from "../types.js";
@@ -47,7 +48,42 @@ export interface UpOptions extends ReplicaOptions {
   cdpPort?: number;
   headless?: boolean;
   bundledBrowser?: boolean;
+  /** Take in a new recording or build as soon as one lands, without a restart. Default on. */
+  follow?: boolean;
+  /** Told when the copy was reloaded. */
+  onReload?: (why: string) => void;
 }
+
+/** The default ports, or the first set 10, 20, ... above them where all three are free. */
+export async function freePorts(proxy: number, control: number, cdp: number) {
+  const free = (port: number) =>
+    new Promise<boolean>((done) => {
+      const srv = createServer()
+        .once("error", () => done(false))
+        .once("listening", () => srv.close(() => done(true)))
+        .listen(port, "127.0.0.1");
+    });
+  for (let k = 0; k < 50; k++) {
+    const set = { proxy: proxy + 10 * k, control: control + 10 * k, cdp: cdp + 10 * k };
+    if ((await free(set.proxy)) && (await free(set.control)) && (await free(set.cdp))) return set;
+  }
+  throw new Error("No free ports found near the defaults. Choose them with --port, --control-port and --cdp-port.");
+}
+
+/** The file a receiver or a build touches when the copy has something new; a running copy watches it. */
+export const updatedFile = (paths: AppPaths) => join(paths.run, "copy-updated.json");
+
+export function markCopyUpdated(paths: AppPaths, why: string) {
+  writeFileSync(join(ensureDir(paths.run), "copy-updated.json"), JSON.stringify({ at: new Date().toISOString(), why }));
+}
+
+const readStamp = (paths: AppPaths) => {
+  try {
+    return readFileSync(updatedFile(paths), "utf8");
+  } catch {
+    return "";
+  }
+};
 
 /** Start the copy: replica + intercepting proxy + control endpoints. */
 export async function up(paths: AppPaths, config: AppConfig, opts: UpOptions = {}): Promise<RunningSandbox> {
@@ -59,7 +95,30 @@ export async function up(paths: AppPaths, config: AppConfig, opts: UpOptions = {
   const ca = await ensureCa(paths);
   const proxy = mockttp.getLocal({ https: { key: ca.key, cert: ca.cert } });
   await proxy.start(opts.proxyPort ?? 0);
+  // A new recording or build: load it into the running copy. Requests that arrive meanwhile wait for it.
+  let reloading: Promise<void> | undefined;
+  let stamp = readStamp(paths);
+  const watcher =
+    opts.follow === false
+      ? undefined
+      : setInterval(() => {
+          const now = readStamp(paths);
+          if (!now || now === stamp || reloading) return;
+          stamp = now;
+          let why = "new recording";
+          try {
+            why = (JSON.parse(now) as { why?: string }).why ?? why;
+          } catch {}
+          reloading = replica
+            .load()
+            .then(() => opts.onReload?.(why))
+            .catch((e) => log(`could not load the update (${(e as Error).message}); the copy keeps running`))
+            .finally(() => {
+              reloading = undefined;
+            });
+        }, 2000);
   await proxy.forAnyRequest().thenCallback(async (req) => {
+    if (reloading) await reloading;
     // The proxy library listens on every network interface; answer this machine only.
     const from = req.remoteIpAddress ?? "";
     if (from && !/^(127\.|::1$|::ffff:127\.)/.test(from))
@@ -174,6 +233,7 @@ export async function up(paths: AppPaths, config: AppConfig, opts: UpOptions = {
     cdpUrl,
     startUrl: config.startUrl,
     async stop() {
+      if (watcher) clearInterval(watcher);
       chrome?.kill();
       await proxy.stop();
       control.closeAllConnections?.();

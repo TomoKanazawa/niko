@@ -55,36 +55,33 @@ Often the app can only be reached with a login that belongs to someone else: a c
 in another office. Then the recording and the copy live on two machines.
 
 ```
-Machine with the login                    Your server
-----------------------                    -----------
-niko record        -- scrubbed -->        niko serve
-(read-only, uses      recording           (builds and checks the copy)
- the login made       over https          niko up
- on that machine)                         (the sandbox)
-      |                                        ^
-      v                                        |
- the real app                             your developers
-                                          and their agent
+Customer's machine                         Your server
+------------------                         -----------
+Niko Recorder      -- scrubbed -->         niko serve
+(background, read-    recording            (builds and checks the copy)
+ only, signs in from  over https           niko up
+ the computer's own                        (the sandbox)
+ password store)                                ^
+      |                                    your developers
+      v                                    and their agent
+ the real app
 ```
 
 On your server, register the app and start the receiver:
 
 ```bash
-niko init https://app.example.com --remote    # prints a token for this app
+niko init https://app.example.com --remote --server https://niko.yourcompany.com   # prints a one-time invite link
 niko serve --max-usd 20                       # builds each recording, $20 at most per app
 ```
 
-On the machine with the login, one command. A person logs in once in the window it opens:
+Email the invite link to the customer. They download Niko Recorder from the page it opens, click Connect, log in
+once and click Save when Chrome offers to save the password. That is all they ever do. From then on it runs in
+the background, re-checks the app every hour, sends a new recording only when the app changed, and signs in
+again by itself when the app logs it out. Your running copy takes each new recording in by itself.
 
-```bash
-niko record --server https://niko.yourcompany.com --token <token>
-```
-
-From then on it re-checks the app every hour and sends a new recording only when the app changed.
-
-- **The login never leaves the machine it was made on.** No password is stored anywhere. The browser profile,
-  the session cookies and the raw recording stay there; what is sent has cookies, tokens and passwords
-  replaced by placeholders.
+- **The login never leaves the machine it was made on.** Niko never sees the password: Chrome keeps it in the
+  computer's own password store and fills it in. The session stays in that Chrome; what is sent has cookies,
+  tokens and passwords replaced by placeholders.
 - **It only reads.** Nothing that changes the app is sent, whoever clicks.
 - **The recording does go to your server**, with the app's data in it. Send it only where you are allowed to.
 - **Without `--max-usd` nothing is spent**: each recording updates a replay copy.
@@ -117,8 +114,9 @@ More in the guide: [Record on one machine, build on another](docs/GUIDE.md#10-re
 | `niko drift` | Re-check the live app, read-only, and report what changed. `--update` refreshes the copy |
 | `niko schedule daily` | Run the drift check every day |
 | `niko adopt` | Take in a login a person made in their own browser, so no password is stored |
-| `niko init <url> --remote` / `niko serve` | On your server: register an app recorded elsewhere, and receive its recordings |
-| `niko record` | On the machine with the login: record read-only and send the scrubbed recording to `niko serve` |
+| `niko init <url> --remote` / `niko serve` | On your server: register an app recorded elsewhere (prints an invite link), and receive its recordings |
+| `niko status` | Each app's invite, recorder, recordings and running copy |
+| `niko recorder install` / `niko record` | On the machine with the login: take up the invite, record read-only in the background and send the scrubbed recording to `niko serve` |
 | `niko doctor` | Check this machine |
 
 While the copy runs, a control port answers `POST /reset`, `GET /state` (the database as JSON, for test
@@ -175,7 +173,7 @@ host a copy anywhere that serves static files, use the build command `pnpm docs:
 
 ## Rules for this repo
 
-- Never commit captures, HAR files, certificates or keys (`.niko/` is git-ignored).
+- Never commit captures, certificates or keys (`.niko/` is git-ignored).
 - No recordings of other companies' software and no bot-detection evasion in this repository.
 - Development targets are the test app here or our own test systems with fictional data.
 

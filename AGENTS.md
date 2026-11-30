@@ -31,16 +31,22 @@ stores no password. Do not export or handle anyone's cookies unless the person t
 
 Five commands do not return until stopped: `niko up`, `niko adopt --serve` (a localhost receiver for pushed
 sessions), `niko serve` (the receiver for recordings made on other machines), `niko record` without `--once`
-(it re-checks the app every hour), and the test app `node fixtures/tiny-clinic/server.mjs`. Start them in the
+(it re-checks the app every hour), and the test app `node fixtures/tiny-clinic/server.mjs`. `niko login` and
+`niko recorder install` wait for a person to log in and close the window. Start them in the
 background, or in a separate terminal, and stop `up` with `niko down` and the others by killing the process.
 `niko drift --wait <minutes>` also blocks, for up to that long, while it waits for a session. Add `--headless`
 to `up`, `capture` and `drift` if you have no display; `niko record` shows no window unless asked.
 
-When the app is recorded on one machine and the copy is built on another (guide, section 10): `niko record`
-opens a login window the first time, so on a machine with no person use `niko record --once --no-login`, then
-`niko adopt <file>`, then `niko record --once`. Give it the token through `NIKO_TOKEN`, not on the command
-line, and never print the token. `niko serve` spends money only when started with `--max-usd`, and that amount
-is the total per app: tell the person the cap before you start it.
+When the app is recorded on one machine and the copy is built on another (guide, section 10): on the server,
+`niko init <url> --remote --server <https address>` prints a one-time invite link. Hand the link only to the
+person the user named; it is the one thing that lets a recorder send recordings. On the recording machine,
+`niko recorder install --invite <link>` (or `niko record --invite <link>`) opens a login window the first time,
+so on a machine with no person use `niko record --once --no-login --invite <link>`, then `niko adopt <file>`,
+then `niko record --once`. Do not install the background job (`niko recorder install` without `--no-start`) on a
+machine unless the person told you to: it keeps recording the app from then on. Never print the contents of
+`recorder.json`: it holds the recorder's private key. A token from `niko invite --token` goes through
+`NIKO_TOKEN`, never on the command line. `niko serve` spends money only when started with `--max-usd`, and that
+amount is the total per app: tell the person the cap before you start it.
 
 Your shell may not keep variables, aliases or the working folder between commands. Use the full path of
 `bin/niko`, and `cd` into the working folder in the same command line as each call:
@@ -84,7 +90,7 @@ Do not judge by whether a command exited without an error. Check the result:
 | Step | Evidence that it worked |
 |---|---|
 | Capture | The summary line shows more than a handful of exchanges, and `niko analyze` lists `read` endpoints. One state and zero actions from `--explore` means it was looking at a login page |
-| Copy running | `curl -s http://127.0.0.1:8878/health` returns `"ok": true`. For the first few seconds it does not answer or says `false`; repeat until it is true before attaching |
+| Copy running | `curl -s http://127.0.0.1:8878/health` returns `"ok": true` (a second copy running at the same time uses 8888, a third 8898; `niko status` lists them). For the first few seconds it does not answer or says `false`; repeat until it is true before attaching |
 | Copy is really the copy | Stop or disconnect the real app if you can, then load a recorded page through the attached Chrome. Or check that the request appears in `GET /log` |
 | Agent run | `GET /log` has no entries with `served` equal to `uncaptured` or `external` for what the agent needed |
 | A write was kept | The row is in `GET /state`, and it is gone again after `niko reset` (the request log survives a reset) |
@@ -94,7 +100,7 @@ Do not judge by whether a command exited without an error. Check the result:
 
 The copy is only seen by the Chrome that `niko up` started. A browser you launch yourself, `curl`, or a
 fetch tool goes to the real app, not the copy. Attach to `http://127.0.0.1:9333` over the Chrome DevTools
-Protocol.
+Protocol (or the address `niko up` and `niko status` print, when several copies run).
 
 ## Reporting back
 
@@ -116,7 +122,7 @@ Never include the contents of `.niko/<app>/captures/`, cookies or keys in a repo
 ```bash
 pnpm install
 pnpm --filter useniko exec playwright install chromium
-pnpm build && pnpm test      # 64 tests, about four minutes
+pnpm build && pnpm test      # 77 tests, about six minutes
 pnpm lint
 ```
 

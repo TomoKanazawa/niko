@@ -1,14 +1,24 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify } from "node:crypto";
+import {
+  createReadStream,
+  existsSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
 import { createServer as createTlsServer } from "node:https";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createGunzip } from "node:zlib";
 import YAML from "yaml";
 import { analyze } from "../analyze/index.js";
 import { type BuildOptions, type BuildState, build } from "../builder/index.js";
 import { loadPolicy, savePolicy } from "../capture/index.js";
 import { initApp } from "../init.js";
+import { markCopyUpdated } from "../runtime/server.js";
 import type { AppConfig, Cluster, Manifest, Policy } from "../types.js";
 import {
   type AppPaths,
@@ -49,6 +59,129 @@ export function enrollApp(
 ): { paths: AppPaths; config: AppConfig; token: string } {
   const { paths, config } = initApp(url, opts);
   return { paths, config, token: issueToken(paths) };
+}
+
+/**
+ * Invites. `issueInvite` makes a one-time code for an app; the link that carries it is emailed to the person whose
+ * machine will record. Their recorder makes its own key pair, sends the public half with the code, and from then on
+ * signs every request. The code works once, expires, and the key it enrols can only send recordings of that app.
+ * Only the code's hash is kept here.
+ */
+interface InviteRecord {
+  hash: string;
+  createdAt: string;
+  expiresAt: string;
+  usedAt?: string;
+}
+const INVITE_FILE = "invite.json";
+const KEYS_DIR = "recorders";
+
+export function issueInvite(paths: AppPaths, days = 7): { code: string; expiresAt: string } {
+  const code = randomBytes(24).toString("base64url");
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + days * 86_400_000).toISOString();
+  const record: InviteRecord = { hash: sha(code), createdAt: now.toISOString(), expiresAt };
+  writeFileSync(join(ensureDir(paths.root), INVITE_FILE), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+  return { code, expiresAt };
+}
+
+/** The address an invite link points at. */
+export const inviteLink = (server: string, code: string) => `${server.replace(/\/+$/, "")}/invite/${code}`;
+
+export function inviteState(paths: AppPaths): {
+  state: "none" | "open" | "used" | "expired";
+  expiresAt?: string;
+  usedAt?: string;
+} {
+  const file = join(paths.root, INVITE_FILE);
+  if (!existsSync(file)) return { state: "none" };
+  const r = readJson<InviteRecord>(file);
+  if (r.usedAt) return { state: "used", usedAt: r.usedAt };
+  if (Date.parse(r.expiresAt) < Date.now()) return { state: "expired", expiresAt: r.expiresAt };
+  return { state: "open", expiresAt: r.expiresAt };
+}
+
+/** Public keys of the recorders enrolled for an app. */
+export function enrolledKeys(paths: AppPaths): { keyId: string; addedAt: string }[] {
+  const dir = join(paths.root, KEYS_DIR);
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((f) => f.endsWith(".json"))
+    .map((f) => readJson<{ keyId: string; addedAt: string }>(join(dir, f)));
+}
+
+/** Find the app whose open invite this code is, comparing every app so the time taken says nothing. */
+function appForInvite(root: string, code: string): string | undefined {
+  if (!code || !existsSync(root)) return undefined;
+  const given = Buffer.from(sha(code));
+  let found: string | undefined;
+  for (const d of readdirSync(root, { withFileTypes: true })) {
+    const file = join(root, d.name, INVITE_FILE);
+    if (!d.isDirectory() || !existsSync(file)) continue;
+    const kept = Buffer.from(readJson<InviteRecord>(file).hash);
+    if (kept.length === given.length && timingSafeEqual(kept, given)) found = d.name;
+  }
+  return found;
+}
+
+const keyIdOf = (der: Buffer) => createHash("sha256").update(der).digest("hex").slice(0, 32);
+
+/** The app a signed request comes from: a valid signature by an enrolled key, recent, and not seen before. */
+function appForSignature(
+  root: string,
+  header: string,
+  method: string,
+  path: string,
+  seen: Map<string, number>,
+): string | undefined {
+  const f = Object.fromEntries(
+    header
+      .replace(/^Niko-Signature\s+/, "")
+      .split(",")
+      .map((kv) => kv.trim().split("=", 2) as [string, string]),
+  );
+  const { key, ts, nonce, sig } = f as Record<string, string | undefined>;
+  if (!key || !ts || !nonce || !sig || !/^[0-9a-f]{32}$/.test(key) || !/^[0-9a-f]{16,64}$/.test(nonce))
+    return undefined;
+  const t = Number(ts);
+  // Five minutes either way allows for clocks that are a little off; a copied request is refused after that.
+  if (!Number.isFinite(t) || Math.abs(Date.now() - t) > 5 * 60_000 || seen.has(nonce)) return undefined;
+  if (!existsSync(root)) return undefined;
+  for (const d of readdirSync(root, { withFileTypes: true })) {
+    const file = join(root, d.name, KEYS_DIR, `${key}.json`);
+    if (!d.isDirectory() || !existsSync(file)) continue;
+    const k = readJson<{ publicKey: string }>(file);
+    const publicKey = createPublicKey({ key: Buffer.from(k.publicKey, "base64"), format: "der", type: "spki" });
+    const ok = verify(null, Buffer.from(`${method}\n${path}\n${ts}\n${nonce}`), publicKey, Buffer.from(sig, "base64"));
+    if (!ok) return undefined;
+    const now = Date.now();
+    for (const [n, at] of seen) if (now - at > 11 * 60_000) seen.delete(n);
+    seen.set(nonce, now);
+    return d.name;
+  }
+  return undefined;
+}
+
+const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+/** The page a person sees when they click the invite link. */
+function invitePage(opts: { app?: AppConfig; link: string; state: string; download?: string }): string {
+  const body =
+    opts.state !== "open" || !opts.app
+      ? `<h1>This invite cannot be used</h1><p>${opts.state === "used" ? "It has already been used." : opts.state === "expired" ? "It has expired." : "It is not valid."} Ask the person who sent it for a new one.</p>`
+      : `<h1>Set up Niko Recorder</h1>
+<p>You are asked to let Niko Recorder look at <b>${esc(new URL(opts.app.startUrl).host)}</b> on your computer, so the team that sent this link can test their software on a copy of it instead of on your real account.</p>
+<ul><li>It only looks. It never saves, sends or deletes anything in the app.</li>
+<li>Your password stays in your computer's own password store. Niko never sees it, and it is never sent.</li>
+<li>After the first setup you do not have to do anything again.</li></ul>
+<ol>
+${opts.download ? `<li><a href="${esc(opts.download)}">Download Niko Recorder</a> and open it once.</li>` : ""}
+<li><a class="button" href="niko-recorder://connect?invite=${encodeURIComponent(opts.link)}">Connect Niko Recorder</a></li>
+<li>A Chrome window opens with your app. Log in as usual, and click <b>Save</b> when Chrome offers to save the password. Then close the window.</li>
+</ol>
+<p class="small">Without the app, someone who uses a terminal can run: <code>niko recorder install --invite ${esc(opts.link)}</code></p>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Niko Recorder</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;color:#222}a.button{display:inline-block;background:#2457d6;color:#fff;padding:.5rem 1rem;border-radius:6px;text-decoration:none}.small{font-size:.85rem;color:#666}code{word-break:break-all}</style></head><body>${body}</body></html>`;
 }
 
 /** The app a token was issued for, if any. */
@@ -99,6 +232,8 @@ export interface ServeOptions {
   builder?: typeof build;
   onJob?: (job: JobResult) => void;
   log?: (line: string) => void;
+  /** A recorder app file anyone with an invite may download, served at /download/<its name>. */
+  recorderApp?: string;
 }
 
 export interface ServeHandle {
@@ -260,6 +395,7 @@ export async function serveRecordings(cwd: string, opts: ServeOptions = {}): Pro
       result.note = "The job failed; the recording is kept.";
     }
     patchState(paths, { lastJob: result });
+    if (!result.error) markCopyUpdated(paths, `recording ${id}`);
     say(`${app}: ${id} ${result.error ? `failed: ${result.error}` : result.note}`);
     opts.onJob?.(result);
   };
@@ -297,10 +433,76 @@ export async function serveRecordings(cwd: string, opts: ServeOptions = {}): Pro
     }
   };
 
+  const nonces = new Map<string, number>();
+  const download = opts.recorderApp ? `/download/${encodeURIComponent(basename(opts.recorderApp))}` : undefined;
+
+  /** Taking up an invite: the recorder's public key for the code. */
+  const redeem = async (code: string, req: IncomingMessage, res: ServerResponse) => {
+    const app = appForInvite(root, code);
+    const paths = app ? appPaths(app, cwd) : undefined;
+    if (!app || !paths || inviteState(paths).state !== "open")
+      return send(res, 410, {
+        error: "This invite cannot be used: it was used already, it expired, or it is not valid.",
+      });
+    const body = JSON.parse(await readSmall(req)) as { publicKey?: unknown };
+    let der: Buffer;
+    try {
+      if (typeof body.publicKey !== "string") throw new Error();
+      der = Buffer.from(body.publicKey, "base64");
+      if (createPublicKey({ key: der, format: "der", type: "spki" }).asymmetricKeyType !== "ed25519") throw new Error();
+    } catch {
+      return send(res, 422, { error: "The invite needs an ed25519 public key." });
+    }
+    const keyId = keyIdOf(der);
+    writeJson(join(ensureDir(join(paths.root, KEYS_DIR)), `${keyId}.json`), {
+      keyId,
+      publicKey: der.toString("base64"),
+      addedAt: new Date().toISOString(),
+    });
+    const inviteFile = join(paths.root, INVITE_FILE);
+    writeFileSync(
+      inviteFile,
+      `${JSON.stringify({ ...readJson<InviteRecord>(inviteFile), usedAt: new Date().toISOString() }, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+    const c = loadConfig(paths);
+    say(`${app}: a recorder took up the invite (key ${keyId.slice(0, 8)})`);
+    return send(res, 200, { app: c.app, startUrl: c.startUrl, origins: c.origins, keyId });
+  };
+
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     const path = new URL(req.url ?? "/", "http://x").pathname;
     if (req.method === "GET" && path === "/health") return send(res, 200, { ok: true, tool: TOOL_VERSION });
-    const app = appForToken(root, /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1] ?? "");
+    const invite = /^\/invite\/([A-Za-z0-9_-]{16,64})$/.exec(path)?.[1];
+    if (invite && req.method === "POST") return redeem(invite, req, res);
+    if (invite && req.method === "GET") {
+      const app = appForInvite(root, invite);
+      const paths = app ? appPaths(app, cwd) : undefined;
+      const proto = (req.headers["x-forwarded-proto"] as string | undefined) ?? (opts.tls ? "https" : "http");
+      const link = `${proto}://${req.headers.host ?? "localhost"}${path}`;
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      return res.end(
+        invitePage({
+          app: paths ? loadConfig(paths) : undefined,
+          link,
+          state: paths ? inviteState(paths).state : "invalid",
+          download,
+        }),
+      );
+    }
+    if (download && (req.method === "GET" || req.method === "HEAD") && path === download && opts.recorderApp) {
+      res.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-length": statSync(opts.recorderApp).size,
+        "content-disposition": `attachment; filename="${basename(opts.recorderApp).replace(/"/g, "")}"`,
+      });
+      if (req.method === "HEAD") return void res.end();
+      return void createReadStream(opts.recorderApp).pipe(res);
+    }
+    const authz = req.headers.authorization ?? "";
+    const app = authz.startsWith("Niko-Signature ")
+      ? appForSignature(root, authz, req.method ?? "", path, nonces)
+      : appForToken(root, /^Bearer (.+)$/.exec(authz)?.[1] ?? "");
     if (!app) {
       res.once("finish", () => req.destroy());
       return send(res, 401, { error: "Missing or wrong token." });
@@ -336,7 +538,7 @@ export async function serveRecordings(cwd: string, opts: ServeOptions = {}): Pro
       });
     send(res, 404, {
       error: "Unknown address.",
-      endpoints: ["GET /app", "POST /recordings", "POST /status", "GET /status"],
+      endpoints: ["GET /app", "POST /recordings", "POST /status", "GET /status", "GET|POST /invite/<code>"],
     });
   };
 

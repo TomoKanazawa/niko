@@ -383,7 +383,11 @@ the log.
 ### Options
 
 - `--headless` runs Chrome without a window.
-- `--port`, `--control-port`, `--cdp-port` change the three ports (defaults 8877, 8878, 9333).
+- `--port`, `--control-port`, `--cdp-port` change the three ports (defaults 8877, 8878, 9333). Without them,
+  a second copy started while one is running takes the next free set 10 above (8887, 8888, 9343), so copies of
+  several apps run at once. `niko status` lists each running copy with its addresses.
+- `--no-follow` keeps the copy as it is when a new recording or build lands. By default the running copy takes
+  it in by itself and prints `The copy was updated`.
 - `--replay-only` ignores the handlers and answers only from recordings.
 - `--today` changes the clock the handlers use when they create dates (a new record's timestamp, for example).
   By default that clock continues from the end of the last capture, so new dates stay consistent with the
@@ -515,7 +519,7 @@ screen. It only reads. It prints a report and saves it to `.niko/<app>/drift/dri
 | 0 | No drift |
 | 1 | Behavioural or cosmetic changes only (something was added, or page markup changed) |
 | 2 | Breaking changes (something your agent may rely on was removed or renamed) |
-| 3 | The login has expired. Run `niko login`, then try again |
+| 3 | The login has expired and Chrome could not sign in again. Run `niko login`, then try again |
 
 Changes in data alone (a new patient, a different total) are not drift.
 
@@ -528,9 +532,16 @@ Changes in data alone (a new patient, a different total) are not drift.
 ### Staying logged in without a stored password
 
 Some apps end a session quickly, so a daily drift check keeps running into an expired login. Niko never stores
-a password to solve this. Instead it reuses a session a person already made in their own browser, during their
-normal use of the app. Niko does the recording and the drift check; a human does the logging in.
+a password to solve this.
 
+**Let Chrome sign in again.** When a person logs in with `niko login` (or `niko init` without `--no-login`),
+the window is plain Chrome on the tool's profile. When Chrome offers to save the password, they click Save, and
+Chrome keeps it in the computer's own password store. From then on, every capture and drift check that finds the
+app's login page lets Chrome fill the saved login in, presses Enter, and carries on. Niko never reads the
+password; it checks only that Chrome filled a field in. `niko login` says at the end whether the login was saved.
+
+**Hand over a session.** Where Chrome cannot do it, reuse a session a person already made in their own browser,
+during their normal use of the app. Niko does the recording and the drift check; a human does the logging in.
 There are two ways to hand a fresh session over.
 
 **Drop a cookies file.** Export the app's cookies from whatever browser the person uses (Firefox, Safari, Edge
@@ -540,8 +551,8 @@ or Chrome, through its developer tools or a cookie-export add-on) and take them 
 niko adopt cookies.json
 ```
 
-Niko keeps only the cookies for the app's own address, writes them to the saved login, and then loads a
-recorded page to check the session is really signed in. It prints whether the session is live. Nothing else in
+Niko keeps only the cookies for the app's own address, puts them into the tool's Chrome profile at its next
+start (the file is then deleted), and loads a recorded page to check the session is really signed in. It prints whether the session is live. Nothing else in
 the file is read, and no password is involved.
 
 **Keep a receiver open.** For unattended monitoring, run a small receiver on your machine:
@@ -572,18 +583,20 @@ an add-on does see HttpOnly cookies, which is why the hand-over is a file or a p
 
 Use this when the login belongs to someone else (a client, a customer, another office) and the copy is for you.
 The recording is made on their machine, with the login they make there. The copy is built and run on yours.
+Below, **you** run the server and **the customer** has the login.
 
 ```
-Machine with the login                    Your server
-----------------------                    -----------
-niko record        -- scrubbed -->        niko serve
-(read-only, uses      recording           (builds and checks the copy)
- the login made       over https          niko up
- on that machine)                         (the sandbox)
-      |                                        ^
-      v                                        |
- the real app                             your developers
-                                          and their agent
+Customer's machine                         Your server
+------------------                         -----------
+Niko Recorder      -- scrubbed -->         niko serve
+(runs in the          recording            (builds and checks the copy)
+ background, read-    over https           niko up
+ only, signs in from                       (the sandbox)
+ the computer's own                             ^
+ password store)                                |
+      |                                    your developers
+      v                                    and their agent
+ the real app
 ```
 
 Recording from their machine also means the app sees the address it always sees. A session used from two places
@@ -591,31 +604,41 @@ at once is what a stolen session looks like, and some apps end it.
 
 ### On your server
 
-Register the app. This does not open a browser:
+Register the app. This opens no browser. Give your server's public https address once; it is remembered:
 
 ```bash
-niko init https://app.example.com --remote
+niko init https://app.example.com --remote --server https://niko.yourcompany.com
 ```
 
 ```
+Created /srv/niko/.niko/app.example.com
 This app is recorded on another machine. Start the receiver here with: niko serve
-On the machine that can log in to the app, run:
-  niko record --server <this receiver's https address> --token <token>
-The token is shown only now and is for this app only. Running this command again replaces it.
+Invite for app.example.com, usable once, until 2026-12-06:
+  https://niko.yourcompany.com/invite/X6Zfnf6cAHo7dyrOjWH253SdmeFYWXCZ
+Send the link to the person who will record the app. A new invite replaces this one.
 ```
 
 Then start the receiver and leave it running:
 
 ```bash
-niko serve
+niko serve --recorder-app dist-recorder/Niko-Recorder-macos.zip
 ```
 
 ```
-Receiver listening on http://127.0.0.1:8787. Register an app with: niko init <url> --remote
+Receiver listening on http://127.0.0.1:8787. Register an app with: niko init <url> --remote --server <https address>
 No --max-usd: each recording updates a replay copy and nothing is spent.
 Press Ctrl-C to stop.
 ```
 
+Email the invite link to the customer. Nothing secret is in the email except that link, and the link works once.
+
+- **The invite.** It works once and expires after 7 days (`--expires <days>`). When the customer's recorder takes
+  it up, the recorder makes its own key pair on their machine and sends only the public half. From then on it
+  signs every request with that key; the private half never leaves their machine. That key can only send
+  recordings of that one app. `niko invite` makes a new link, which replaces the old one.
+- **The recorder app.** `--recorder-app` offers the Niko Recorder download on the invite page. Build it on a
+  Mac with `pnpm package:recorder` (see "The recorder app" below). Without it, the page shows the command line
+  instead.
 - **Spending.** Without `--max-usd` the receiver never calls a model: every recording updates a replay copy.
   With `niko serve --max-usd 20` it builds the stateful copy from the first recording and rebuilds the changed
   endpoints from later ones. The amount is the most it may spend on one app in total, over all its builds. When
@@ -623,27 +646,59 @@ Press Ctrl-C to stop.
 - **Reaching it.** The receiver listens on this machine only. Other machines reach it through whatever
   already gives your server https: a reverse proxy, a load balancer, a tunnel. Or let it serve https itself:
   `niko serve --host 0.0.0.0 --cert cert.pem --key key.pem`. A recorder refuses a plain `http://` address
-  unless it is `localhost`, because the recording and the token would cross the network unprotected.
-- **Tokens.** A token is for one app. A recording sent with it is filed under that app whatever the sender
-  claims, and is refused if it is a recording of other addresses. The receiver keeps only a hash of the token.
+  unless it is `localhost`, because the recording would cross the network unprotected.
 
-### On the machine with the login
+### On the customer's machine
 
-Install Niko there (section 3), then:
+The invite page tells the customer what to do, in plain words:
 
-```bash
-niko record --server https://niko.yourcompany.com --token <token>
-```
+1. Download Niko Recorder and open it once.
+2. Click **Connect Niko Recorder** on the page.
+3. A Chrome window opens with their app. They log in as usual, click **Save** when Chrome offers to save the
+   password, and close the window.
 
-1. A browser window opens. The person logs in to the app as usual and closes the window. This happens once.
-2. Niko crawls the app by itself, read-only, and sends the recording.
-3. It stays running. Every hour it re-checks the app with the same login, and sends a new recording only when
-   the app changed in a way an agent would notice (section 9). A change in data alone, or in page markup alone,
-   sends nothing.
+That is all they ever do. Niko Recorder then:
+
+- checks that Chrome saved the login, and says so if it did not;
+- installs itself as a background job that starts with the computer (a LaunchAgent on macOS);
+- crawls the app by itself, read-only, and sends the scrubbed recording;
+- re-checks the app every hour, and sends a new recording only when the app changed in a way an agent would
+  notice (section 9);
+- when the app logs it out, signs in again by itself: Chrome fills in the saved login and Niko presses Enter.
+
+**Niko never sees the password.** Chrome keeps it in the computer's own password store (the Keychain on a Mac).
+Niko checks only that Chrome filled a field in, never what is in it. On a login that asks for the name on a
+page of its own and the password on the next, Niko keeps the sign-in name (on that machine only) and types it;
+never the password.
+
+**When signing in fails**, for example because the password was changed, Niko tries once per round and stops
+after two failures in a row, so the account is not locked. It tells your server, and `niko status` shows it.
+The customer opens Niko Recorder again and chooses "Log in again".
 
 The app is always set up as a real person's account (section 5): nothing that changes it is sent, whoever
-clicks, and requests are paced. The server address and the token are remembered, so later it is just
-`niko record`.
+clicks, and requests are paced.
+
+### The same from a terminal
+
+Someone who uses a terminal can do the customer's part with Niko installed (section 3):
+
+```bash
+niko recorder install --invite https://niko.yourcompany.com/invite/<code>
+```
+
+| Command | What it does |
+|---|---|
+| `niko recorder install --invite <link>` | Takes up the invite, opens the login window once, installs the background job. `--dir <folder>`, `--no-login`, `--no-start` |
+| `niko recorder login` | Opens the login window again, then restarts the background job. `--app <name>` |
+| `niko recorder status` | The apps this machine records, and how each one's last round went |
+| `niko recorder uninstall` | Stops the background job. `--forget` also deletes its folder, the saved login and the recordings |
+
+The background job runs `niko record` in the recorder's folder (`~/Library/Application Support/Niko Recorder`
+on a Mac). To run it by hand instead, without the background job:
+
+```bash
+niko record --invite https://niko.yourcompany.com/invite/<code>
+```
 
 | Option | What it does |
 |---|---|
@@ -655,23 +710,39 @@ clicks, and requests are paced. The server address and the token are remembered,
 | `--show` | Show the browser window while it records |
 | `--no-login` | Do not open the login window |
 
-`NIKO_SERVER` and `NIKO_TOKEN` can be set instead of `--server` and `--token`, which keeps the token out of the
-shell history.
+`NIKO_INVITE` can be set instead of `--invite`. An older set-up with a token still works: `niko invite --token`
+on your server prints one, and `niko record --server <url> --token <token>` (or `NIKO_SERVER` and `NIKO_TOKEN`)
+uses it.
 
-**When the login expires**, the recorder says so, tells the receiver, and tries again at the next round. Nothing
-is sent meanwhile. A person logs in again with `niko login`, or hands over a session from their own browser with
-`niko adopt` (section 9). No password is stored at any point.
+**With no person at that machine**, run `niko record --once --no-login --invite <link>` to set the folder up,
+take a session in with `niko adopt cookies.json`, then run `niko record`.
 
-**With no person at that machine**, run `niko record --once --no-login` to set the folder up, take a session in
-with `niko adopt cookies.json`, then run `niko record`.
+### The recorder app
+
+`pnpm package:recorder`, on a Mac, builds `dist-recorder/Niko Recorder.app` and a zip of it (about 60 MB). The
+app carries its own Node and Niko, so the customer needs no terminal. It opens `niko-recorder://` links, which is
+what the invite page's Connect button is. When it installs the background job it copies what it needs into the
+recorder's folder, so the job keeps working if the app is moved or deleted.
+
+By default the app is signed for this Mac only, and other Macs refuse to open it without a warning. To send it
+to customers, sign it with an Apple Developer ID and notarize it:
+
+```bash
+NIKO_SIGN_IDENTITY="Developer ID Application: Your Company (TEAMID)" pnpm package:recorder
+```
+
+The script then prints the two notarization commands.
 
 ### What is sent and what stays
 
-| Sent to your server | Stays on the machine with the login |
+| Sent to your server | Stays on the customer's machine |
 |---|---|
-| The scrubbed recording: requests, responses and page snapshots, with cookies, tokens and passwords replaced by placeholders | The browser profile and the saved session cookies |
-| The read/write decisions (`policy.yaml`) | The raw recording and its HAR file |
-| For a re-check: which endpoints changed | The table of real values behind the placeholders (`pseudonyms.json`) |
+| The scrubbed recording: requests, responses and page snapshots, with cookies, tokens and passwords replaced by placeholders | The login: in Chrome's profile and the computer's password store, never in a file of Niko's |
+| The read/write decisions (`policy.yaml`) | The recorder's private key (`recorder.json`) |
+| For a re-check: which endpoints changed | The sign-in name, for a two-page login only (`signin.json`) |
+
+The recorder keeps no raw recording: once the scrubbed copy exists, the raw one is deleted. Its table of
+placeholders (`pseudonyms.json`) keeps secrets by their hash only.
 
 The recording does hold the app's data: names, records, whatever the pages showed. Only secrets are removed by
 default (section 11). Send it only to a server that is allowed to hold that data.
@@ -681,29 +752,47 @@ default (section 11). Send it only to a server that is allowed to hold that data
 The receiver prints one line per event:
 
 ```
-127.0.0.1_4010: recording 20261120-063919 received (290 files, 0.4 MB)
-127.0.0.1_4010: 20261120-063919 The copy replays the new recording. Nothing was built: no spending cap was given.
-127.0.0.1_4010: recorder says recorded
+app.example.com: a recorder took up the invite (key 3f9a01c2)
+app.example.com: recording 20261129-234014 received (290 files, 0.4 MB)
+app.example.com: 20261129-234014 The copy replays the new recording. Nothing was built: no spending cap was given.
+app.example.com: recorder says recorded
 ```
 
-From there the app is like any other under `.niko/` on your server: `niko up`, `niko reset`, `niko verify`,
-`niko report`. After a new recording arrives, stop and start `niko up` to pick it up. `GET /status` on the
-receiver, with the token, returns the number of recordings, the last job and what the recorder last said.
+`niko status` shows every app at a glance:
+
+```
+app.example.com  https://app.example.com/
+  invite:     used 2026-11-29T23:39; 1 recorder connected
+  recorder:   drift at 2026-11-29T23:41 (4 changes, worst: breaking)
+  recordings: 2; last: The copy replays the new recording. Nothing was built: no spending cap was given.
+  copy:       running; agent attaches to http://127.0.0.1:9333, control http://127.0.0.1:8878
+```
+
+From there the app is like any other under `.niko/` on your server: `niko up --app <name>`, `niko reset`,
+`niko verify`, `niko report`. A running copy takes in each new recording or build by itself, within a few
+seconds, and prints `The copy was updated`; its data goes back to the seed when it does. `niko up --no-follow`
+keeps it as it is. Copies of several apps run at once: each `niko up` takes the default ports, or the next free
+set 10 above them (section 6).
 
 ### Limits
 
-- The recorder is this command-line tool. The machine with the login needs Node and a browser; there is no
-  packaged installer yet.
+- The recorder app is built for macOS only. On Windows and Linux the customer's machine needs Node and Niko, and
+  runs `niko recorder install`; the background job there is a logon task (Windows) or a systemd user unit
+  (Linux), and neither has been tried on a real machine yet.
+- Signing in again needs Chrome or Edge on that machine. Without one, Niko uses its own Chromium, whose password
+  store is weaker.
+- It cannot get past a login that asks for a code from a phone or an authenticator every time, a CAPTCHA, or a
+  passkey. Most apps ask for a code only on a new device: the customer enters it once in the login window and
+  ticks "remember this device".
 - The crawl clicks safe links and buttons only. Use `--human` when screens are behind forms.
-- The receiver does not start or restart `niko up`.
-- A login that expires still needs a person to log in again, on that machine.
 
 ## 11. Secrets and personal data
 
 **Secrets.** Before anything else reads a capture, session cookies, tokens, CSRF values and typed passwords are
 replaced with placeholders such as `SBX_SESSION_1`. The analysis, the builder and the copy only ever see that
-version. The untouched recording stays in `.niko/<app>/captures/<id>/` on your machine, with the Chrome
-profile and the saved cookies. Treat that folder like a password and never commit it.
+version. The untouched recording stays in `.niko/<app>/captures/<id>/` on your machine, next to the Chrome
+profile that holds the login. Treat that folder like a password and never commit it. The table behind the
+placeholders, `pseudonyms.json`, keeps secrets by their hash only.
 
 **Personal data.** By default the tool removes secrets only. If the app shows real people's data:
 
@@ -728,8 +817,8 @@ Every command accepts `--app <name>`, needed only when `.niko/` holds more than 
 |---|---|---|
 | `niko doctor` | Checks the machine | |
 | `niko init <url>` | Creates `.niko/<app>/` and opens Chrome for a login. `--no-login`, `--origin <origin...>`, `--real-account` | A person, unless `--no-login` |
-| `niko login` | Opens Chrome with the saved profile to log in again | A person |
-| `niko forget` | Deletes the saved login (the tool's Chrome profile and session cookies) | |
+| `niko login` | Opens Chrome with the saved profile to log in again, and says whether Chrome saved the login | A person |
+| `niko forget` | Deletes the saved login (the tool's Chrome profile) | |
 | `niko adopt [file]` | Takes in a login made in a person's own browser (a cookies file), or `--serve` to receive pushed sessions. `--port <n>`, `--no-probe` | A cookies export |
 | `niko capture` | Records a person's session until the window is closed. `--screenshots`, `--label <text>`, `--after-reset`, `--delay <s>`, `--forget-after` | A person |
 | `niko capture --script <file>` | Records a scripted session. `--headless` | |
@@ -740,14 +829,18 @@ Every command accepts `--app <name>`, needed only when `.niko/` holds more than 
 | `niko build` | Has a model write the stateful copy, then checks it. `--max-usd <x>`, `--yes`, `--resume`, `--cluster <ids>` | API key |
 | `niko verify` | Checks the copy against the recordings. `--json`, `--cluster <ids>`, `--no-write`. Exit 1 on failure | |
 | `niko report` | Prints the labels per endpoint and per action as Markdown; also saved as `replica/report.md` | |
-| `niko up` | Runs the copy and a Chrome attached to it. `--headless`, `--no-chrome`, `--replay-only`, `--today`, `--port`, `--control-port`, `--cdp-port` | |
+| `niko up` | Runs the copy and a Chrome attached to it, and takes in new recordings while it runs. `--headless`, `--no-chrome`, `--replay-only`, `--today`, `--no-follow`, `--port`, `--control-port`, `--cdp-port` | |
 | `niko reset` | Puts the running copy's data back to the start | A running copy |
 | `niko down` | Stops the running copy | A running copy |
 | `niko drift` | Compares the real app with the recordings. `--headless`, `--update`, `--max-usd <x>`, `--wait <minutes>`, `--port <n>`. Exit 0, 1, 2 or 3 | A valid login, or an adopted one |
 | `niko schedule daily` | Writes a daily drift job. `--hour <h>` | |
-| `niko init <url> --remote` | Registers an app that is recorded on another machine and prints its token. Opens no browser | |
-| `niko serve` | Receives recordings from `niko record` and keeps each app's copy up to date. `--port <n>` (default 8787), `--host <address>`, `--cert <file>`, `--key <file>`, `--max-usd <x>` (total per app; without it nothing is built). Runs until stopped | API key, only with `--max-usd` |
-| `niko record` | Records the app read-only and sends the scrubbed recording to a receiver, then re-checks every hour. `--server <url>`, `--token <token>`, `--every <minutes>`, `--once`, `--human`, `--show`, `--no-login`, `--max-actions <n>`, `--delay <s>`. Runs until stopped unless `--once` | A person to log in once |
+| `niko init <url> --remote` | Registers an app that is recorded on another machine and prints a one-time invite link. `--server <url>` (remembered), `--expires <days>`. Opens no browser | |
+| `niko invite` | A new invite link for that app, replacing the old one. `--server <url>`, `--expires <days>`, `--token` (a token for a recorder set up by hand instead) | |
+| `niko serve` | Receives recordings from `niko record` and keeps each app's copy up to date. `--port <n>` (default 8787), `--host <address>`, `--cert <file>`, `--key <file>`, `--max-usd <x>` (total per app; without it nothing is built), `--recorder-app <file>`. Runs until stopped | API key, only with `--max-usd` |
+| `niko status` | Each app here: its invite, its recorder, its recordings and builds, and its running copy. `--json` | |
+| `niko record` | Records the app read-only and sends the scrubbed recording to a receiver, then re-checks every hour. `--invite <link>`, `--server <url>` and `--token <token>`, `--every <minutes>`, `--once`, `--human`, `--show`, `--no-login`, `--max-actions <n>`, `--delay <s>`. Runs until stopped unless `--once` | A person to log in once |
+| `niko recorder install` | On the customer's machine: takes up the invite, logs in once, installs the background job. `--invite <link>`, `--dir <folder>`, `--no-login`, `--no-start` | A person to log in once |
+| `niko recorder login` / `status` / `uninstall` | Log in again, show the last round, or stop the background job (`--forget` deletes its folder) | |
 
 Errors are printed as `niko: <message>` and the command exits with code 1.
 
@@ -759,13 +852,15 @@ Everything for an app is under `.niko/<app>/`. The parts you may want to read or
 |---|---|
 | `niko.config.yaml` | Start address, origins in scope, scrub mode, model names, budgets |
 | `policy.yaml` | Read or write decision per request kind |
-| `captures/<id>/` | One recording: events, bodies, page snapshots, a HAR file, and the scrubbed version |
+| `captures/<id>/` | One recording: events, bodies, page snapshots, and the scrubbed version (a recorder keeps only the scrubbed version) |
 | `analysis/` | Endpoints, what changes by itself, the held-back set, an OpenAPI file for the JSON endpoints |
 | `replica/` | The stateful copy: `schema.sql`, `seed.sql`, `routes/`, `templates/`, `ledger.json`, `report.md` |
 | `drift/` | The latest drift report |
-| `profile/`, `session-cookies.json`, `ca/` | The saved login and the copy's certificate. Private |
-| `recorder.json` | On a recording machine: the receiver's address, its token, and which recordings were sent. Private |
-| `upload-token.sha256` | On a receiving server: the hash of the app's token |
+| `profile/`, `ca/` | The tool's Chrome profile, which holds the login, and the copy's certificate. Private |
+| `signin.json` | Which page the login was on, and the sign-in name for a two-page login. Never a password. Private |
+| `recorder.json` | On a recording machine: the receiver's address, the recorder's private key (or a token), which recordings were sent, and the last round. Private |
+| `invite.json`, `recorders/` | On a receiving server: the hash of the open invite, and the public key of each recorder that took one up |
+| `upload-token.sha256` | On a receiving server: the hash of a token from `niko invite --token` |
 
 The complete list with formats is in [FORMATS.md](FORMATS.md).
 
@@ -780,7 +875,9 @@ To start an app again from nothing, delete `.niko/<app>/`. To remove one recordi
 | `501` with `X-Niko: uncaptured` | That request was never recorded with those parameters | Record a session that makes it, then restart the copy |
 | The copy shows a record but not the one your agent asked for | Replay copies only know recorded records | Record that record, or build the stateful copy |
 | A write "works" but nothing changes | It is a replay copy, or that endpoint is replayed-only | Build the stateful copy; record a read after the write |
-| `The app's session has expired` | The app logged the tool out | `niko login`, or re-run a `--script` capture that logs in |
+| `The app's session has expired` | The app logged the tool out, and Chrome had no saved login to sign in with | `niko login` and click Save when Chrome offers, or re-run a `--script` capture that logs in |
+| `niko status` shows `sign-in-stopped` | Signing in from the saved login failed twice in a row (the password was probably changed) | On the customer's machine: open Niko Recorder and choose "Log in again", or `niko recorder login` |
+| `This invite cannot be used` | The link was used already, or it expired | `niko invite` on your server, and send the new link |
 | `capture --explore` reports `Explored 1 states with 0 actions` | It landed on the login page | The same: log in again |
 | `Capture <id> has not been scrubbed` | A capture folder is incomplete | `niko scrub`; if it persists, delete that folder under `captures/` |
 | `Capture <id> holds personal data and has not been reviewed` | `scrub --pii` was used | `niko scrub --review`, then `niko scrub --confirm` |

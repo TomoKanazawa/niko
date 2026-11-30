@@ -5,6 +5,7 @@ import { instanceKey, resolveRequest } from "../analyze/cluster.js";
 import { type Ex, loadAnalysis, loadCorpus } from "../analyze/index.js";
 import { normalizeBody } from "../analyze/normalize.js";
 import { type CaptureOptions, capture } from "../capture/index.js";
+import { LOGIN_RE } from "../capture/signin.js";
 import type { AppConfig, Cluster, Manifest } from "../types.js";
 import { type AppPaths, contentType, ensureDir, isTextType, readJson, writeJson } from "../util.js";
 
@@ -33,7 +34,7 @@ export class SessionExpired extends Error {
   }
 }
 
-export const LOGIN_RE = /(^|[/_.-])(login|signin|sign-in|sso|authenticate)([/_.-]|$)/i;
+export { LOGIN_RE };
 const CONTROL_ROLES = /^(button|textbox|combobox|checkbox|radio|tab|menuitem|searchbox|switch|slider|spinbutton)$/;
 
 /** Field names and types of a JSON value, values removed. */
@@ -95,7 +96,7 @@ const diffSets = (a: Set<string>, b: Set<string>) => ({
 export async function drift(
   paths: AppPaths,
   config: AppConfig,
-  opts: Pick<CaptureOptions, "headless" | "bundledBrowser"> & { maxPages?: number } = {},
+  opts: Pick<CaptureOptions, "headless" | "bundledBrowser" | "signIn" | "onSignIn"> & { maxPages?: number } = {},
 ): Promise<DriftReport> {
   const { clusters, volatile, corpus } = loadAnalysis(paths, config);
   const classOf = new Map(clusters.map((c) => [c.id, c]));
@@ -137,6 +138,8 @@ export async function drift(
     probe: false,
     headless: opts.headless,
     bundledBrowser: opts.bundledBrowser,
+    signIn: opts.signIn,
+    onSignIn: opts.onSignIn,
     label: "drift check",
     script: async (page, { recorder, context }) => {
       for (const x of visit) {

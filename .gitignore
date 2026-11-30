@@ -12,3 +12,4 @@ private/
 docs/.vitepress/cache/
 docs/agents.md
 docs/public/LICENSE.txt
+dist-recorder/

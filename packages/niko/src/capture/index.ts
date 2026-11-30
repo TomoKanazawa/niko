@@ -11,6 +11,7 @@ import { guessFromShape, judgeRequest } from "./gate.js";
 import { PACED_TYPES, Pacer, RateWatch, type RobotsRules, disallowedBy, robotsRules } from "./pace.js";
 import { NOTICE_SCRIPT } from "./pagescript.js";
 import { Recorder } from "./recorder.js";
+import { type SignInOutcome, signIn } from "./signin.js";
 
 export interface CaptureOptions {
   mode: "human" | "explore" | "script";
@@ -37,6 +38,10 @@ export interface CaptureOptions {
   delaySeconds?: number;
   /** Delete the saved login when the capture ends. */
   forgetAfter?: boolean;
+  /** Before recording, sign in again from the browser's saved login when the app shows its login page. Default on. */
+  signIn?: boolean;
+  /** Told what the sign-in pass did. */
+  onSignIn?: (r: SignInOutcome) => void;
 }
 
 /** Delete the saved login: the tool's Chrome profile and the session cookies kept beside it. */
@@ -48,40 +53,31 @@ export function forgetSession(paths: AppPaths): boolean {
   return had;
 }
 
-export async function launchBrowser(
-  paths: AppPaths,
-  opts: { headless?: boolean; bundledBrowser?: boolean; harPath?: string },
-) {
+/**
+ * Open the tool's browser profile.
+ *
+ * Installed Chrome is used with the computer's own password vault (Playwright's mock keychain and plain password
+ * store are switched off), so a login saved there by a person can be filled in again by the browser itself.
+ * Chrome is told to restore the last session, which keeps cookies with no expiry date across restarts; nothing of
+ * the session is written by Niko. A session handed over with `niko adopt` is taken into the profile on the next
+ * launch and its file deleted.
+ */
+export async function launchBrowser(paths: AppPaths, opts: { headless?: boolean; bundledBrowser?: boolean }) {
   const context = await launchContext(paths, opts);
-  // Chrome forgets session cookies (no expiry date) when it closes, and many apps log in with exactly those.
-  // Keep them next to the profile so unattended runs (explore, drift) start logged in.
   const file = join(paths.root, "session-cookies.json");
   if (existsSync(file)) {
     try {
       await context.addCookies(JSON.parse(readFileSync(file, "utf8")));
+      rmSync(file, { force: true });
     } catch {}
   }
-  const save = async () => {
-    try {
-      const cookies = (await context.cookies()).filter((c) => c.expires === -1);
-      writeFileSync(file, JSON.stringify(cookies), { mode: 0o600 });
-    } catch {}
-  };
-  const timer = setInterval(save, 2000);
-  context.on("close", () => clearInterval(timer));
-  const close = context.close.bind(context);
-  context.close = async (...args: Parameters<typeof close>) => {
-    await save();
-    clearInterval(timer);
-    return close(...args);
-  };
   return context;
 }
 
-async function launchContext(
-  paths: AppPaths,
-  opts: { headless?: boolean; bundledBrowser?: boolean; harPath?: string },
-) {
+/** Browser switches shared by every launch of the tool's profile. */
+export const KEEP_SESSION = "--restore-last-session";
+
+async function launchContext(paths: AppPaths, opts: { headless?: boolean; bundledBrowser?: boolean }) {
   ensureDir(paths.profile);
   // The profile holds a live login. Only the user may read it, even if the folder was made by an older version.
   for (const dir of [paths.root, paths.profile]) chmodSync(dir, 0o700);
@@ -89,16 +85,21 @@ async function launchContext(
     headless: opts.headless ?? false,
     serviceWorkers: "block" as const,
     viewport: { width: 1366, height: 900 },
-    recordHar: opts.harPath ? { path: opts.harPath, content: "embed" as const } : undefined,
+    args: [KEEP_SESSION],
   };
   if (!opts.bundledBrowser) {
     try {
-      return await chromium.launchPersistentContext(paths.profile, { ...common, channel: "chrome" });
+      return await chromium.launchPersistentContext(paths.profile, {
+        ...common,
+        channel: "chrome",
+        ignoreDefaultArgs: ["--use-mock-keychain", "--password-store=basic"],
+      });
     } catch (e) {
       log(`Installed Chrome not usable (${(e as Error).message.split("\n")[0]}); using bundled Chromium.`);
     }
   }
-  return chromium.launchPersistentContext(paths.profile, common);
+  // The full Chromium build: the stripped-down headless one has no password manager.
+  return chromium.launchPersistentContext(paths.profile, { ...common, channel: "chromium" });
 }
 
 export function loadPolicy(paths: AppPaths): Policy {
@@ -122,7 +123,6 @@ export function newCaptureId() {
 export async function capture(paths: AppPaths, config: AppConfig, opts: CaptureOptions): Promise<string> {
   const id = newCaptureId();
   const dir = ensureDir(join(paths.captures, id));
-  ensureDir(join(dir, "har"));
   const startUrl = opts.startUrl ?? config.startUrl;
   const policy = loadPolicy(paths);
   const strict = config.realAccount === true;
@@ -131,11 +131,7 @@ export async function capture(paths: AppPaths, config: AppConfig, opts: CaptureO
   const gated = strict || opts.mode === "explore" || opts.gate === true;
   const allowWrites = strict ? false : (opts.allowWrites ?? !gated);
 
-  const context = await launchBrowser(paths, {
-    headless: opts.headless,
-    bundledBrowser: opts.bundledBrowser,
-    harPath: join(dir, "har", "1.har"),
-  });
+  const context = await launchBrowser(paths, { headless: opts.headless, bundledBrowser: opts.bundledBrowser });
   const manifest: Manifest = {
     toolVersion: TOOL_VERSION,
     id,
@@ -173,6 +169,18 @@ export async function capture(paths: AppPaths, config: AppConfig, opts: CaptureO
   const pacer = new Pacer((delay ?? 0) * 1000);
   const rate = new RateWatch(config.origins, strict);
   rate.attach(context);
+
+  // Sign in again from the browser's saved login before anything records or gates: the login request is never
+  // recorded, and the gate would stop it as a write. Its page loads are paced like any other.
+  if (opts.signIn !== false) {
+    try {
+      const r = await signIn(context.pages()[0] ?? (await context.newPage()), paths, startUrl, () => pacer.wait());
+      opts.onSignIn?.(r);
+    } catch (e) {
+      opts.onSignIn?.({ result: "failed", reason: (e as Error).message.split("\n")[0]! });
+    }
+    await pacer.wait();
+  }
 
   // Network gate. Off for a person or script on a system you own; in exploration, drift checks and real-account
   // mode it blocks anything that is not known to be a read.
